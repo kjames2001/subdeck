@@ -1,0 +1,64 @@
+name: subdeck
+
+services:
+  hy-mt3:
+    image: ghcr.io/ggml-org/llama.cpp:full-vulkan
+    container_name: subdeck-hy-mt3
+    restart: unless-stopped
+    entrypoint: ["/app/llama-server"]
+    mem_limit: 4g
+    memswap_limit: 4g
+    devices:
+      - /dev/dri:/dev/dri
+    security_opt:
+      - label:disable
+    ports:
+      - "127.0.0.1:8099:8080"
+    volumes:
+      - ./models:/models:ro
+    command:
+      - -m
+      - /models/Hy-MT3-1.8B-Q4_K_M.gguf
+      - -ngl
+      - "99"
+      - -t
+      - "8"
+      - -c
+      - "8192"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health || wget -qO- http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: subdeck-worker
+    restart: unless-stopped
+    mem_limit: 2g
+    memswap_limit: 2g
+    depends_on:
+      hy-mt3:
+        condition: service_healthy
+    volumes:
+      - /var/mnt/media:/media
+      - subdeck-state:/state
+    environment:
+      TZ: Africa/Gaborone
+      MEDIA: /media/media
+      STATE_DIR: /state
+      HYMT3_URL: http://hy-mt3:8080/v1/chat/completions
+      HYMT3_MODEL: Hy-MT3-1.8B-Q4_K_M
+      VISION_URL: ${VISION_URL:-}
+      VISION_MODEL: ${VISION_MODEL:-qwen4-35b-a3b}
+      INTERVAL: ${INTERVAL:-300}
+
+volumes:
+  subdeck-state:
