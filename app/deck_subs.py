@@ -26,15 +26,32 @@ import file_to_srt
 import translate_srt
 
 MEDIA = Path(os.environ.get("MEDIA", "/media/media"))
-DIRS = [d for d in os.environ.get("MEDIA_DIRS", "movies,series,porn,hdmovies,mvs,3D movies").split(",") if d]
+def media_dirs():
+    explicit = [d for d in os.environ.get("MEDIA_DIRS", "").split(",") if d]
+    if explicit:
+        return explicit
+    try:
+        return sorted(p.name for p in MEDIA.iterdir() if p.is_dir())
+    except OSError:
+        return []
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".ts", ".m4v", ".wmv", ".flv", ".webm"}
 HYMT3_URL = os.environ.get("HYMT3_URL", "http://hy-mt3:8080/v1/chat/completions")
-HYMT3_MODEL = os.environ.get("HYMT3_MODEL", "Hy-MT3-1.8B-Q4_K_M")
+HYMT3_MODEL = os.environ.get("HYMT3_MODEL", os.environ.get("TRANSLATE_MODEL", "Hy-MT3-1.8B-Q4_K_M"))
+STT_ENGINE = os.environ.get("STT_ENGINE", "tinyasr")  # tinyasr | whisper
+WHISPER_URL = os.environ.get("WHISPER_URL", "http://whisper:9000")  # subgen-style /asr
+TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "")  # force a pack, e.g. en-ru-uk
 VISION_URL = os.environ.get("VISION_URL", "")  # e.g. seppia chat completions endpoint
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen4-35b-a3b")
 TINYASR_DIR = os.environ.get("TINYASR_DIR", "/app/tinyasr")
-THREADS = int(os.environ.get("TINYASR_THREADS", "8"))
+THREADS = int(os.environ.get("TINYASR_THREADS", "4"))
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
+TARGET_LANG = os.environ.get("TARGET_LANG", "zh")  # output language code
+OUT_SUFFIX = f".{TARGET_LANG}.srt"                 # <stem>.zh.srt etc.
+BAZARR_URL = os.environ.get("BAZARR_URL", "")      # e.g. http://bazarr:6767
+BAZARR_API_KEY = os.environ.get("BAZARR_API_KEY", "")
+# Bazarr-side mount -> worker-side mount, e.g. "/movies:/media/movies,/tv:/media/series"
+BAZARR_PATH_MAP = os.environ.get(
+    "BAZARR_PATH_MAP", "/movies:/media/media/movies,/tv:/media/media/series")
 FAIL_MARKER_TTL = 7 * 86400
 
 HALLUCINATION = re.compile(
@@ -54,9 +71,19 @@ class Abort(Exception):
 
 
 def disk_present():
-    with open("/proc/self/mounts") as f:
-        return any(len(p) > 2 and p[1] == str(MEDIA.parent) and p[2] == "exfat"
-                   for p in (l.split() for l in f))
+    """True if the media root is reachable. On the Deck the root is an
+    exFAT automount whose mount table entry disappears when unplugged,
+    so check the table there instead of stat-ing (which can hang)."""
+    try:
+        if MEDIA.is_dir():
+            with open("/proc/self/mounts") as f:
+                if any(p[1] == str(MEDIA.parent) and p[2] == "exfat"
+                       for p in (l.split() for l in f) if len(p) > 2):
+                    return True
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def sidecar(path, ext):
@@ -150,7 +177,7 @@ def has_soft_subs(path):
     base = glob.escape(str(path.with_name(path.stem)))
     for ext in ("srt", "ass", "ssa", "sub", "idx", "vtt"):
         for hit in glob.glob(f"{base}.{ext}") + glob.glob(f"{base}.*.{ext}"):
-            if not hit.endswith(".zh.srt"):
+            if not hit.endswith(OUT_SUFFIX):
                 return True
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s",
@@ -202,13 +229,39 @@ def has_hardcoded_subs(path):
                 pass
 
 
+def transcribe_whisper(path):
+    """Extract audio and POST to a whisper.cpp server (subgen-style /asr)."""
+    with tempfile.TemporaryDirectory() as td:
+        wav = os.path.join(td, "a.wav")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vn",
+                        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", wav],
+                       capture_output=True, timeout=1800, check=True)
+        boundary = "subdeck"
+        body = (f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="audio_file"; filename="a.wav"\r\n'
+                f"Content-Type: application/octet-stream\r\n\r\n").encode() + \
+            Path(wav).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{WHISPER_URL.rstrip('/')}/asr?output=srt&task=transcribe",
+            data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        with urllib.request.urlopen(req, timeout=18000) as r:
+            return r.read().decode("utf-8", "replace")
+
+
 def transcribe(path):
     """Transcribe with TinyASR; returns SRT text or ''."""
+    if STT_ENGINE == "whisper":
+        log(f"  stt=whisper {WHISPER_URL}")
+        return transcribe_whisper(path)
     binary = os.path.join(TINYASR_DIR, "transcribe")
     f32 = file_to_srt.extract_audio(str(path), "ffmpeg")
     try:
-        language, _prob, pack = file_to_srt.resolve_language(
-            binary, TINYASR_DIR, f32, "auto", THREADS)
+        if TRANSCRIBE_MODEL and TRANSCRIBE_MODEL in file_to_srt.load_pack_langs(TINYASR_DIR):
+            language = file_to_srt.load_pack_langs(TINYASR_DIR)[TRANSCRIBE_MODEL][0]
+            pack = TRANSCRIBE_MODEL
+        else:
+            language, prob, pack = file_to_srt.resolve_language(
+                binary, TINYASR_DIR, f32, TRANSCRIBE_MODEL or "auto", THREADS)
         segments, decode_s = file_to_srt.transcribe(
             binary, TINYASR_DIR, pack, language, f32, THREADS)
         segments = file_to_srt.rechunk_words(segments)
@@ -224,16 +277,24 @@ def transcribe(path):
 
 
 def translate(srt):
-    """Translate an SRT to Simplified Chinese via Hy-MT3, timestamps kept."""
+    """Translate an SRT to Simplified Chinese via Hy-MT3, timestamps kept.
+    One retry: llama-server restarts under memory pressure."""
     cues = translate_srt.parse_cues(srt)
-    out = translate_srt.translate_cues(cues, HYMT3_URL, HYMT3_MODEL, batch=20)
-    return "".join(f"{n}\n{ts}\n{text}\n\n" for n, ts, text in out)
+    for attempt in range(2):
+        try:
+            out = translate_srt.translate_cues(cues, HYMT3_URL, HYMT3_MODEL,
+                                               batch=20, target_lang=TARGET_LANG)
+            return "\n\n".join(out) + "\n"
+        except Exception:
+            if attempt == 1:
+                raise
+            time.sleep(10)
 
 
 def process(path):
-    zh = sidecar(path, ".zh.srt")
-    hard = sidecar(path, ".zh_hardcoded")
-    soft = sidecar(path, ".zh_softsubs")
+    zh = sidecar(path, OUT_SUFFIX)
+    hard = sidecar(path, f".{TARGET_LANG}_hardcoded")
+    soft = sidecar(path, f".{TARGET_LANG}_softsubs")
     if zh.exists() or hard.exists() or soft.exists():
         return "skip"
     if is_fresh_fail(path):
@@ -264,11 +325,11 @@ def process(path):
         set_fail(path, "only hallucinated cues")
         log(f"only hallucinated cues: {path}")
         return "empty"
-    text = re.sub(r"[^\u4e00-\u9fff]", "", srt)
-    if len(text) / max(len(srt), 1) > 0.3:
+    text = re.sub(r"[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7a3]", "", srt)
+    if TARGET_LANG in ("zh", "ja", "ko") and len(text) / max(len(srt), 1) > 0.3:
         zh.write_text(srt, encoding="utf-8")
         clear_fail(path)
-        log(f"already Chinese, saved: {zh}")
+        log(f"already {TARGET_LANG}, saved: {zh}")
         return "done"
     try:
         zh.write_text(clean_srt(translate(srt)), encoding="utf-8")
@@ -281,11 +342,57 @@ def process(path):
     return "done"
 
 
+def bazarr_wanted():
+    """Wanted video paths from Bazarr, translated to worker-side mounts.
+
+    Uses /api/movies/wanted and /api/episodes/wanted (entries carry a
+    `path` in Bazarr's own mount namespace, e.g. /movies/... or /tv/...).
+    Returns None if Bazarr is unreachable or unconfigured, so the caller
+    falls back to the plain filesystem scan.
+    """
+    if not BAZARR_URL or not BAZARR_API_KEY:
+        return None
+    paths = []
+    for kind in ("movies", "episodes"):
+        try:
+            req = urllib.request.Request(
+                f"{BAZARR_URL.rstrip('/')}/api/{kind}/wanted?apikey={BAZARR_API_KEY}")
+            with urllib.request.urlopen(req, timeout=60) as r:
+                entries = json.load(r)
+        except Exception as e:
+            log(f"bazarr {kind}/wanted failed ({e}); filesystem scan fallback")
+            return None
+        for e in entries:
+            p = e.get("path")
+            if p:
+                paths.append(p)
+    out = []
+    for p in paths:
+        for src, dst in (pair.split(":", 1) for pair in BAZARR_PATH_MAP.split(",") if ":" in pair):
+            if p == src or p.startswith(src + "/"):
+                out.append(Path(dst + p[len(src):]))
+                break
+    log(f"bazarr wanted: {len(out)} files")
+    return out
+
+
 def scan(args):
+    wanted = bazarr_wanted()
+    if wanted is not None:
+        done = 0
+        for p in sorted(wanted):
+            if not p.is_file():
+                continue
+            r = process(p)
+            if r in ("done", "hardcoded", "softsubs"):
+                done += 1
+                if args.limit and done >= args.limit:
+                    return
+        return
     if not disk_present():
         raise Abort("media disk not mounted")
     done = 0
-    for d in DIRS:
+    for d in media_dirs():
         root = MEDIA / d
         if not root.is_dir():
             continue

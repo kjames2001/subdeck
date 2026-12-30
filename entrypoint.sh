@@ -1,14 +1,13 @@
 #!/bin/bash
-# Worker loop: scan the media library every INTERVAL seconds.
-# The container is started/stopped by deck-stack@subdeck.service, which is
-# bound to deck-media-active.target — so it stops automatically when the
-# SSD is ejected or AC is lost, and starts again on re-plug.
+# Worker loop: ensure TinyASR packs, then scan every INTERVAL seconds.
+# The container is started/stopped by deck-stack@subdeck.service (Deck)
+# or plain `docker compose up -d` (any host); stopping on SSD eject is
+# handled by the host's deck-media machinery on the Deck.
 set -u
 INTERVAL="${INTERVAL:-300}"
 cd /app
+python3 ensure_packs.py || echo "[entrypoint] pack check failed, continuing"
 while true; do
-  if python3 deck_subs.py "$@"; then
-    :
-  fi
+  python3 deck_subs.py "$@" || true
   sleep "$INTERVAL"
 done

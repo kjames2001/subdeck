@@ -2,9 +2,14 @@
 # translate_srt.py - SRT translation with an OpenAI-compatible chat endpoint,
 # preserving cue indices and timestamps exactly.
 #
-# Library:  translate_cues(cues, endpoint, model, batch=20) -> [(n, ts, text)]
-# CLI:      python app/translate_srt.py IN.srt OUT.srt ENDPOINT MODEL [batch]
+# Library:  translate_cues(cues, endpoint, model, batch=20, target_lang="zh")
+# CLI:      python app/translate_srt.py IN.srt OUT.srt ENDPOINT MODEL [batch] [target_lang]
 import json, os, re, sys, time, urllib.request
+
+LANG_NAMES = {"zh": "Simplified Chinese", "en": "English", "ja": "Japanese",
+              "ko": "Korean", "fr": "French", "de": "German", "ru": "Russian",
+              "uk": "Ukrainian", "es": "Spanish", "pt": "Portuguese",
+              "it": "Italian", "ar": "Arabic", "hi": "Hindi"}
 
 
 def parse_cues(text):
@@ -30,8 +35,9 @@ def call(endpoint, model, prompt, max_tokens=2048):
         return json.load(r)["choices"][0]["message"]["content"].strip()
 
 
-def _prompt(block):
-    return ("Please accurately translate the following text into Simplified Chinese.\n"
+def _prompt(block, target_lang="zh"):
+    name = LANG_NAMES.get(target_lang, target_lang)
+    return (f"Please accurately translate the following text into {name}.\n"
             "You must **retain the exact same number of delimiters in the translation. "
             "Strictly do not omit, escape, or translate these symbols, and pay close "
             "attention to their placement**.\n\n"
@@ -40,19 +46,19 @@ def _prompt(block):
             "nothing else.\n\n" + block)
 
 
-def translate_cues(cues, endpoint, model, batch=20, log=print):
+def translate_cues(cues, endpoint, model, batch=20, log=print, target_lang="zh"):
     result = []
     for i in range(0, len(cues), batch):
         chunk = cues[i:i + batch]
         block = "\n\n".join(f"{n}\n{ts}\n{text}" for n, ts, text in chunk)
-        translated = parse_cues(call(endpoint, model, _prompt(block)))
+        translated = parse_cues(call(endpoint, model, _prompt(block, target_lang)))
         if len(translated) != len(chunk):
             log(f"batch {i}: got {len(translated)} cues, expected {len(chunk)}; "
                 "falling back per cue")
             translated = []
             for n, ts, text in chunk:
                 one = parse_cues(call(endpoint, model,
-                                      _prompt(f"{n}\n{ts}\n{text}"),
+                                      _prompt(f"{n}\n{ts}\n{text}", target_lang),
                                       max_tokens=256))
                 translated.append(one[0] if one else (n, ts, text))
         # Preserve original indices/timestamps; take only the text from the model.
@@ -65,10 +71,11 @@ def translate_cues(cues, endpoint, model, batch=20, log=print):
 def main(argv):
     inp, outp, endpoint, model = argv[1:5]
     batch = int(argv[5]) if len(argv) > 5 else 20
+    target_lang = argv[6] if len(argv) > 6 else os.environ.get("TARGET_LANG", "zh")
     t0 = time.time()
     cues = parse_cues(open(inp, encoding="utf-8").read())
     print(f"{len(cues)} cues from {inp}")
-    result = translate_cues(cues, endpoint, model, batch=batch)
+    result = translate_cues(cues, endpoint, model, batch=batch, target_lang=target_lang)
     open(outp, "w", encoding="utf-8", newline="\n").write("\n\n".join(result) + "\n")
     print(f"wrote {len(result)} cues -> {outp} in {time.time() - t0:.1f}s")
 

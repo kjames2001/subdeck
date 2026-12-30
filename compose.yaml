@@ -1,28 +1,62 @@
 name: subdeck
+# Pull and run:  docker compose up -d
+# Configure via .env (see .env.example). No host paths assumed except
+# MEDIA_ROOT (default ./media) and /dev/dri for the Vulkan GPU.
 
 services:
+  # One-shot: download the translation GGUF into a named volume if missing.
+  model-fetch:
+    image: alpine:3.21
+    container_name: subdeck-model-fetch
+    restart: "no"
+    volumes:
+      - subdeck-models:/models
+    environment:
+      TRANSLATE_REPO: ${TRANSLATE_REPO:-tencent/Hy-MT3-1.8B-GGUF}
+      TRANSLATE_GGUF: ${TRANSLATE_GGUF:-Hy-MT3-1.8B-Q4_K_M.gguf}
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        EXPECTED=${TRANSLATE_EXPECTED:-1348432160}
+        if [ -f "/models/$$TRANSLATE_GGUF" ] && [ "$(stat -c%s "/models/$$TRANSLATE_GGUF")" = "$$EXPECTED" ]; then
+          echo "model present (size ok)"; exit 0
+        fi
+        rm -f "/models/$$TRANSLATE_GGUF"
+        apk add --no-cache curl >/dev/null
+        curl -sL --retry 5 --retry-all-errors --max-time 3600 -C -
+          -o "/models/$$TRANSLATE_GGUF"
+          "https://huggingface.co/$$TRANSLATE_REPO/resolve/main/$$TRANSLATE_GGUF"
+        GOT=$(stat -c%s "/models/$$TRANSLATE_GGUF")
+        [ "$$GOT" = "$$EXPECTED" ] || { echo "size mismatch: $$GOT != $$EXPECTED"; exit 1; }
+        echo "model downloaded ($$GOT bytes)"
+
   hy-mt3:
     image: ghcr.io/ggml-org/llama.cpp:full-vulkan
     container_name: subdeck-hy-mt3
     restart: unless-stopped
     entrypoint: ["/app/llama-server"]
-    mem_limit: 4g
-    memswap_limit: 4g
+    depends_on:
+      model-fetch:
+        condition: service_completed_successfully
+    mem_limit: ${TRANSLATE_MEM:-4g}
+    memswap_limit: ${TRANSLATE_MEM:-4g}
     devices:
       - /dev/dri:/dev/dri
     security_opt:
       - label:disable
     ports:
-      - "127.0.0.1:8099:8080"
+      - "${TRANSLATE_PORT:-127.0.0.1:8099}:8080"
     volumes:
-      - ./models:/models:ro
+      - subdeck-models:/models:ro
     command:
       - -m
-      - /models/Hy-MT3-1.8B-Q4_K_M.gguf
+      - /models/${TRANSLATE_GGUF:-Hy-MT3-1.8B-Q4_K_M.gguf}
       - -ngl
-      - "99"
+      - "${GPU_LAYERS:-99}"
       - -t
-      - "8"
+      - "${TRANSLATE_THREADS:-8}"
       - -c
       - "8192"
       - --host
@@ -37,28 +71,43 @@ services:
       start_period: 30s
 
   worker:
+    image: ${WORKER_IMAGE:-ghcr.io/kjames2001/subdeck-worker:latest}
     build:
       context: .
       dockerfile: Dockerfile
     container_name: subdeck-worker
     restart: unless-stopped
-    mem_limit: 2g
-    memswap_limit: 2g
+    mem_limit: 3g
+    memswap_limit: 3g
     depends_on:
       hy-mt3:
         condition: service_healthy
     volumes:
-      - /var/mnt/media:/media
+      - ${MEDIA_ROOT:-./media}:/media
       - subdeck-state:/state
+      - subdeck-tinyasr:/app/tinyasr
     environment:
-      TZ: Africa/Gaborone
-      MEDIA: /media/media
+      TZ: ${TZ:-UTC}
+      MEDIA: ${MEDIA:-/media}
+      MEDIA_DIRS: ${MEDIA_DIRS:-}
       STATE_DIR: /state
+      TINYASR_DIR: /app/tinyasr
+      PACKS: ${PACKS:-en-ru-uk,zh,ko,ja,fr-de}
+      TRANSCRIBE_MODEL: ${TRANSCRIBE_MODEL:-}
+      STT_ENGINE: ${STT_ENGINE:-tinyasr}
+      WHISPER_URL: ${WHISPER_URL:-http://whisper:9000}
+      TINYASR_THREADS: ${TINYASR_THREADS:-4}
+      TARGET_LANG: ${TARGET_LANG:-zh}
       HYMT3_URL: http://hy-mt3:8080/v1/chat/completions
-      HYMT3_MODEL: Hy-MT3-1.8B-Q4_K_M
+      TRANSLATE_MODEL: ${TRANSLATE_GGUF:-Hy-MT3-1.8B-Q4_K_M.gguf}
+      BAZARR_URL: ${BAZARR_URL:-}
+      BAZARR_API_KEY: ${BAZARR_API_KEY:-}
+      BAZARR_PATH_MAP: ${BAZARR_PATH_MAP:-/movies:/media/movies,/tv:/media/series}
       VISION_URL: ${VISION_URL:-}
       VISION_MODEL: ${VISION_MODEL:-qwen4-35b-a3b}
       INTERVAL: ${INTERVAL:-300}
 
 volumes:
   subdeck-state:
+  subdeck-models:
+  subdeck-tinyasr:
