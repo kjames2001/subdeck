@@ -47,11 +47,6 @@ THREADS = int(os.environ.get("TINYASR_THREADS", "4"))
 STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
 TARGET_LANG = os.environ.get("TARGET_LANG", "zh")  # output language code
 OUT_SUFFIX = f".{TARGET_LANG}.srt"                 # <stem>.zh.srt etc.
-BAZARR_URL = os.environ.get("BAZARR_URL", "")      # e.g. http://bazarr:6767
-BAZARR_API_KEY = os.environ.get("BAZARR_API_KEY", "")
-# Bazarr-side mount -> worker-side mount, e.g. "/movies:/media/movies,/tv:/media/series"
-BAZARR_PATH_MAP = os.environ.get(
-    "BAZARR_PATH_MAP", "/movies:/media/media/movies,/tv:/media/media/series")
 FAIL_MARKER_TTL = 7 * 86400
 
 HALLUCINATION = re.compile(
@@ -342,53 +337,7 @@ def process(path):
     return "done"
 
 
-def bazarr_wanted():
-    """Wanted video paths from Bazarr, translated to worker-side mounts.
-
-    Uses /api/movies/wanted and /api/episodes/wanted (entries carry a
-    `path` in Bazarr's own mount namespace, e.g. /movies/... or /tv/...).
-    Returns None if Bazarr is unreachable or unconfigured, so the caller
-    falls back to the plain filesystem scan.
-    """
-    if not BAZARR_URL or not BAZARR_API_KEY:
-        return None
-    paths = []
-    for kind in ("movies", "episodes"):
-        try:
-            req = urllib.request.Request(
-                f"{BAZARR_URL.rstrip('/')}/api/{kind}/wanted?apikey={BAZARR_API_KEY}")
-            with urllib.request.urlopen(req, timeout=60) as r:
-                entries = json.load(r)
-        except Exception as e:
-            log(f"bazarr {kind}/wanted failed ({e}); filesystem scan fallback")
-            return None
-        for e in entries:
-            p = e.get("path")
-            if p:
-                paths.append(p)
-    out = []
-    for p in paths:
-        for src, dst in (pair.split(":", 1) for pair in BAZARR_PATH_MAP.split(",") if ":" in pair):
-            if p == src or p.startswith(src + "/"):
-                out.append(Path(dst + p[len(src):]))
-                break
-    log(f"bazarr wanted: {len(out)} files")
-    return out
-
-
 def scan(args):
-    wanted = bazarr_wanted()
-    if wanted is not None:
-        done = 0
-        for p in sorted(wanted):
-            if not p.is_file():
-                continue
-            r = process(p)
-            if r in ("done", "hardcoded", "softsubs"):
-                done += 1
-                if args.limit and done >= args.limit:
-                    return
-        return
     if not disk_present():
         raise Abort("media disk not mounted")
     done = 0

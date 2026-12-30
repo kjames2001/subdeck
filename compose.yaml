@@ -77,6 +77,8 @@ services:
     restart: unless-stopped
     mem_limit: 3g
     memswap_limit: 3g
+    ports:
+      - "${API_PORT:-8098}:8098"
     depends_on:
       hy-mt3:
         condition: service_healthy
@@ -98,12 +100,12 @@ services:
       TARGET_LANG: ${TARGET_LANG:-zh}
       HYMT3_URL: http://hy-mt3:8080/v1/chat/completions
       TRANSLATE_MODEL: ${TRANSLATE_GGUF:-Hy-MT3-1.8B-Q4_K_M.gguf}
-      BAZARR_URL: ${BAZARR_URL:-}
-      BAZARR_API_KEY: ${BAZARR_API_KEY:-}
-      BAZARR_PATH_MAP: ${BAZARR_PATH_MAP:-/movies:/media/movies,/tv:/media/series}
       VISION_URL: ${VISION_URL:-}
       VISION_MODEL: ${VISION_MODEL:-qwen4-35b-a3b}
       INTERVAL: ${INTERVAL:-300}
+      API_ENABLED: ${API_ENABLED:-1}
+      API_PORT: 8098
+      API_KEY: ${API_KEY:-}
 
 volumes:
   subdeck-state:

@@ -41,10 +41,25 @@ Change them in `.env` — no rebuild needed:
   served by llama.cpp.
 - `TARGET_LANG` — output language code (`zh`, `en`, `ja`, `ko`, `fr`, …);
   output files are `<stem>.<lang>.srt`.
-- `BAZARR_URL` + `BAZARR_API_KEY` — process Bazarr's
-  `/api/movies/wanted` and `/api/episodes/wanted` lists first
-  (Bazarr-style, like Sonarr/Radarr integration); falls back to a
-  plain filesystem scan when unset or unreachable.
+
+## REST API (Bazarr-style)
+
+subdeck exposes a Bazarr-compatible API on port 8098, so arr services
+and scripts can drive it instead of waiting for the scan:
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/system/status` | version, uptime, media root, language |
+| GET | `/api/subtitles/wanted` | videos still missing a subtitle |
+| GET | `/api/subtitles/all` | generated subtitles |
+| GET | `/api/subtitles/{id}` | one subtitle's status |
+| GET | `/api/subtitles/{id}/download` | the `.srt` itself |
+| POST | `/api/subtitles/add` | generate for `{"path": "/media/..."}` |
+| POST | `/api/subtitles/{id}/download` | regenerate |
+
+`{id}` is the base64url encoding of the video path. Set `API_KEY` to
+require `?apikey=KEY` or an `X-Api-Key` header. Disable with
+`API_ENABLED=0`.
 
 ## Deck install (SSD-eject wiring)
 
@@ -57,8 +72,8 @@ and on AC, and **stops automatically on SSD ejection** (via
 ```bash
 git clone https://github.com/kjames2001/subdeck ~/docker/subdeck
 cd ~/docker/subdeck
-printf 'MEDIA_ROOT=/var/mnt/media\nMEDIA=/media/media\nBAZARR_PATH_MAP=/movies:/media/media/movies,/tv:/media/media/series\n' > .env
-# optional: BAZARR_URL=http://bazarr:6767 + BAZARR_API_KEY=...
+printf 'MEDIA_ROOT=/var/mnt/media\nMEDIA=/media/media\n' > .env
+# optional: API_KEY=... to require ?apikey= on the REST API (port 8098)
 sudo systemctl enable --now deck-stack@subdeck.service
 ```
 
