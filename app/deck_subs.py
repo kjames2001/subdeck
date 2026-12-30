@@ -37,8 +37,10 @@ def media_dirs():
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".ts", ".m4v", ".wmv", ".flv", ".webm"}
 HYMT3_URL = os.environ.get("HYMT3_URL", "http://hy-mt3:8080/v1/chat/completions")
 HYMT3_MODEL = os.environ.get("HYMT3_MODEL", os.environ.get("TRANSLATE_MODEL", "Hy-MT3-1.8B-Q4_K_M"))
-STT_ENGINE = os.environ.get("STT_ENGINE", "tinyasr")  # tinyasr | whisper
-WHISPER_URL = os.environ.get("WHISPER_URL", "http://whisper:9000")  # subgen-style /asr
+STT_ENGINE = os.environ.get("STT_ENGINE", "whisper")  # whisper | tinyasr
+WHISPER_URL = os.environ.get("WHISPER_URL", "http://whisper:9000")  # whisper.cpp /inference
+ARR_PATH_MAP = os.environ.get(
+    "ARR_PATH_MAP", "/movies:/media/media/movies,/tv:/media/media/series")
 TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "")  # force a pack, e.g. en-ru-uk
 VISION_URL = os.environ.get("VISION_URL", "")  # e.g. seppia chat completions endpoint
 VISION_MODEL = os.environ.get("VISION_MODEL", "qwen4-35b-a3b")
@@ -224,6 +226,26 @@ def has_hardcoded_subs(path):
                 pass
 
 
+def _is_chinese_text(text):
+    body = "\n".join(l for l in text.splitlines()
+                     if "-->" not in l and not l.strip().isdigit())
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", body))
+    return cjk / max(len(body), 1) > 0.3
+
+
+def _whisper_post(wav):
+    boundary = "subdeck"
+    body = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+            f"Content-Type: audio/wav\r\n\r\n").encode() + \
+        Path(wav).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"{WHISPER_URL.rstrip('/')}/inference?response_format=srt",
+        data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=18000) as r:
+        return r.read().decode("utf-8", "replace")
+
+
 def transcribe_whisper(path):
     """Extract audio and POST to a whisper.cpp server (subgen-style /asr)."""
     with tempfile.TemporaryDirectory() as td:
@@ -231,16 +253,30 @@ def transcribe_whisper(path):
         subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-vn",
                         "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", wav],
                        capture_output=True, timeout=1800, check=True)
-        boundary = "subdeck"
-        body = (f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="audio_file"; filename="a.wav"\r\n'
-                f"Content-Type: application/octet-stream\r\n\r\n").encode() + \
-            Path(wav).read_bytes() + f"\r\n--{boundary}--\r\n".encode()
-        req = urllib.request.Request(
-            f"{WHISPER_URL.rstrip('/')}/asr?output=srt&task=transcribe",
-            data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with urllib.request.urlopen(req, timeout=18000) as r:
-            return r.read().decode("utf-8", "replace")
+        return _whisper_post(wav)
+
+
+def probe_native_chinese(path, seconds=30):
+    """Whisper the first `seconds` of audio; True if it is Chinese.
+
+    Whisper's language detection is far more reliable than tinylid's, so
+    native-Chinese videos are skipped without a full transcription.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        wav = os.path.join(td, "probe.wav")
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-t", str(seconds),
+                        "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", wav],
+                       capture_output=True, timeout=300, check=True)
+        return _is_chinese_text(_whisper_post(wav))
+
+
+def is_chinese_original_language(value):
+    """Radarr/Sonarr originalLanguage: id 10 / name 'Chinese', or 'zh'."""
+    if not value:
+        return False
+    if isinstance(value, dict):
+        return value.get("id") == 10 or str(value.get("name", "")).lower() == "chinese"
+    return str(value).lower() in ("zh", "zho", "chi", "chinese")
 
 
 def transcribe(path):
@@ -286,12 +322,17 @@ def translate(srt):
             time.sleep(10)
 
 
-def process(path):
+def process(path, original_language=None):
     zh = sidecar(path, OUT_SUFFIX)
     hard = sidecar(path, f".{TARGET_LANG}_hardcoded")
     soft = sidecar(path, f".{TARGET_LANG}_softsubs")
-    if zh.exists() or hard.exists() or soft.exists():
+    native = sidecar(path, f".{TARGET_LANG}_native")
+    if zh.exists() or hard.exists() or soft.exists() or native.exists():
         return "skip"
+    if TARGET_LANG == "zh" and is_chinese_original_language(original_language):
+        native.touch()
+        log(f"native Chinese (arr metadata), skipped: {path}")
+        return "native"
     if is_fresh_fail(path):
         return "skip"
     if has_soft_subs(path):
@@ -302,6 +343,14 @@ def process(path):
         hard.touch()
         log(f"HARDCODED, skipped: {path}")
         return "hardcoded"
+    if TARGET_LANG == "zh" and STT_ENGINE == "whisper":
+        try:
+            if probe_native_chinese(path):
+                native.touch()
+                log(f"native Chinese (whisper probe), skipped: {path}")
+                return "native"
+        except Exception as e:
+            log(f"native-Chinese probe failed ({e}); transcribing anyway")
     log(f"transcribing: {path}")
     try:
         srt = transcribe(path)

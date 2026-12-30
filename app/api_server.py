@@ -42,15 +42,24 @@ def dec_id(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)).decode()
 
 
-def _run_job(path):
+def _run_job(path, original_language=None):
     with JOBS_LOCK:
         JOBS[str(path)] = {"status": "processing", "started": time.time()}
     try:
-        result = ds.process(Path(path))
+        result = ds.process(Path(path), original_language=original_language)
     except Exception as e:
         result = f"error: {e}"
     with JOBS_LOCK:
         JOBS[str(path)].update({"status": result, "finished": time.time()})
+
+
+def _map_arr_path(p):
+    for pair in ds.ARR_PATH_MAP.split(","):
+        if ":" in pair:
+            src, dst = pair.split(":", 1)
+            if p == src or p.startswith(src + "/"):
+                return str(Path(dst) / p[len(src):].lstrip("/"))
+    return p
 
 
 def _wanted(limit=200):
@@ -71,6 +80,8 @@ def _wanted(limit=200):
                 if ds.sidecar(p, f".{ds.TARGET_LANG}_hardcoded").exists():
                     continue
                 if ds.sidecar(p, f".{ds.TARGET_LANG}_softsubs").exists():
+                    continue
+                if ds.sidecar(p, f".{ds.TARGET_LANG}_native").exists():
                     continue
                 if ds.is_fresh_fail(p):
                     continue
@@ -131,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         parts = [unquote(p) for p in u.path.split("/") if p]
-        if parts[:2] != ["api", "subtitles"] and parts[:2] != ["api", "system"]:
+        if parts[:2] not in (["api", "subtitles"], ["api", "system"], ["api", "webhook"]):
             return self._send(404, {"error": "not found"})
         if not self._auth(qs):
             return self._send(401, {"error": "unauthorized"})
@@ -145,6 +156,23 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, _wanted(int(qs.get("limit", ["200"])[0])))
         if parts == ["api", "subtitles", "all"] and method == "GET":
             return self._send(200, _all(int(qs.get("limit", ["500"])[0])))
+        if parts == ["api", "webhook"] and method == "POST":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n) or b"{}")
+            except Exception:
+                return self._send(400, {"error": "bad JSON body"})
+            file_obj = data.get("movieFile") or data.get("episodeFile") or {}
+            raw = file_obj.get("path") or file_obj.get("relativePath")
+            if not raw:
+                return self._send(200, {"status": "ignored", "event": data.get("eventType")})
+            path = _map_arr_path(raw)
+            lang = ((data.get("movie") or data.get("series") or {}).get("originalLanguage"))
+            if not Path(path).is_file():
+                return self._send(404, {"error": f"video not found: {path}"})
+            threading.Thread(target=_run_job, args=(path, lang), daemon=True).start()
+            return self._send(202, {"id": enc_id(path), "status": "processing",
+                                    "event": data.get("eventType")})
         if parts == ["api", "subtitles", "add"] and method == "POST":
             try:
                 n = int(self.headers.get("Content-Length", "0"))
@@ -158,7 +186,8 @@ class Handler(BaseHTTPRequestHandler):
                 job = JOBS.get(str(path))
             if job and job["status"] == "processing":
                 return self._send(202, {"id": enc_id(path), "status": "processing"})
-            threading.Thread(target=_run_job, args=(path,), daemon=True).start()
+            threading.Thread(target=_run_job,
+                             args=(path, data.get("originalLanguage")), daemon=True).start()
             return self._send(202, {"id": enc_id(path), "status": "processing"})
         if len(parts) == 4 and parts[:2] == ["api", "subtitles"] and parts[3] == "download":
             try:
