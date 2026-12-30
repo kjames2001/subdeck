@@ -25,9 +25,7 @@ services:
         fi
         rm -f "/models/$$TRANSLATE_GGUF"
         apk add --no-cache curl >/dev/null
-        curl -sL --retry 5 --retry-all-errors --max-time 3600 -C -
-          -o "/models/$$TRANSLATE_GGUF"
-          "https://huggingface.co/$$TRANSLATE_REPO/resolve/main/$$TRANSLATE_GGUF"
+        curl -sL --retry 5 --retry-all-errors --max-time 3600 -C - -o "/models/$$TRANSLATE_GGUF" "https://huggingface.co/$$TRANSLATE_REPO/resolve/main/$$TRANSLATE_GGUF"
         GOT=$(stat -c%s "/models/$$TRANSLATE_GGUF")
         [ "$$GOT" = "$$EXPECTED" ] || { echo "size mismatch: $$GOT != $$EXPECTED"; exit 1; }
         echo "model downloaded ($$GOT bytes)"
